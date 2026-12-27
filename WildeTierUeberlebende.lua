@@ -15,7 +15,8 @@
     (Box, Name, Distanz, einstellbare Reichweite, schaltbare Lebensanzeige und
     Tierart-Anzeige als Unterpunkte), Spieler-Modul (unendliche Ausdauer mit
     automatischer Ausdauer-Erkennung, Ausdauer-Regeneration mit einstellbarem
-    Faktor von 1x bis 5x, Schnellheilung mit einstellbarer Heilrate) sowie
+    Faktor von 1x bis 5x sowie eigenstaendige Lebensregeneration mit eigenem
+    Schalter und eigenem Faktor von 1x bis 5x) sowie
     Kampf-Modul (Auto-Attack
     ueber WolfActions/Bite mit frei belegbarer An/Aus-Taste und Auto-Lunge
     ueber die F-Faehigkeit).
@@ -118,11 +119,13 @@ local CONFIG = {
         regen_fallback_rate = 0.1,
         regen_hold_time = 0.15,
         regen_scan_interval = 2,
-        default_fast_heal = false,
-        default_heal_rate = 10,
-        min_heal_rate = 1,
-        max_heal_rate = 50,
-        heal_rate_step = 1,
+        default_life_regen = false,
+        default_life_regen_multiplier = 1,
+        min_life_regen_multiplier = 1,
+        max_life_regen_multiplier = 5,
+        life_regen_multiplier_step = 1,
+        -- Anteil der maximalen Lebenspunkte pro Sekunde bei 1x (0.1 = 10 %/s).
+        life_regen_base_rate = 0.1,
     },
 
     combat = {
@@ -2652,13 +2655,13 @@ function ESP.build_page(page)
 end
 
 --==============================================================
--- 4.10 SPIELER-MODUL (UNENDLICH AUSDAUER, REGENERATION, SCHNELLHEILUNG)
+-- 4.10 SPIELER-MODUL (UNENDLICH AUSDAUER, AUSDAUER- UND LEBENSREGENERATION)
 --==============================================================
--- Ein einziger Heartbeat-Ticker (State.stamina_connection) treibt alle drei
+-- Ein einziger Heartbeat-Ticker (State.stamina_connection) treibt alle
 -- Funktionen in fester Reihenfolge:
 --   1. Unendlich Ausdauer    (fuellt erkannte Ausdauerwerte nur bei Bedarf auf)
 --   2. Ausdauer-Regeneration (nur solange Unendlich Ausdauer aus ist)
---   3. Schnellheilung
+--   3. Lebensregeneration    (unabhaengig von beiden Ausdauer-Funktionen)
 --   4. Sprinttempo           (Teil von Unendlich Ausdauer)
 -- So gibt es keine doppelten Verbindungen und keine widerspruechlichen Schreibzugriffe.
 local Combat
@@ -2687,11 +2690,14 @@ local STAMINA_SPRINT_KEYS = stamina_build_sprint_keys()
 local Stamina = {
     enabled = CONFIG.player.default_infinite_stamina,
     toggle_button = nil,
-    fast_heal = CONFIG.player.default_fast_heal,
-    heal_rate = CONFIG.player.default_heal_rate,
-    heal_toggle_button = nil,
-    heal_slider = nil,
-    heal_value_label = nil,
+    -- Eigenstaendige Lebensregeneration: eigener Schalter, eigener Faktor 1x-5x.
+    life_regen = CONFIG.player.default_life_regen,
+    life_regen_multiplier = CONFIG.player.default_life_regen_multiplier,
+    life_toggle_button = nil,
+    life_slider = nil,
+    life_value_label = nil,
+    -- Laufzeitzustand der Lebensregeneration: zuletzt geschriebener Lebenswert.
+    life_state = nil,
     fast_regen = CONFIG.player.default_fast_regen,
     regen_multiplier = CONFIG.player.default_regen_multiplier,
     regen_toggle_button = nil,
@@ -2699,8 +2705,14 @@ local Stamina = {
     regen_value_label = nil,
     targets = {},
     target_map = {},
-    -- Kompatibilitaetsfeld (API): die Regeneration braucht kein Delta-Tracking mehr.
+    -- Logische Ressourcen ("stamina", "energy", "endurance") mit Anker, Spiegeln
+    -- und ressourcengenauer Max-Kandidatenliste (wird bei refresh_targets gebaut).
+    groups = {},
+    -- Kompatibilitaetsfeld (API): Delta-Tracking wird nicht mehr verwendet.
     tracks = {},
+    -- Laufzeitzustand der Regeneration: eine Quelle + zuletzt geschriebener Wert
+    -- je Ressource. Verhindert Doppelzaehlung und auseinanderlaufende Spiegel.
+    regen_states = {},
     scan_at = nil,
     scan_character = nil,
     base_speed = nil,
@@ -2999,37 +3011,66 @@ local STAMINA_NAME_EXCLUDES = {
     "threshold",
     "delta",
     "change",
+    "bar",
+    "fill",
+    "progress",
+    "display",
+    "label",
+    "text",
+    "alpha",
+    "color",
+    "width",
+    "height",
+    "offset",
+    "transparency",
+    "tooltip",
 }
 
+local STAMINA_RESOURCE_WORDS = {
+    "stamina",
+    "energy",
+    "endurance",
+}
+
+local function stamina_normalize_name(name)
+    local normalized = string.lower(tostring(name or ""))
+    return (string.gsub(normalized, "[%s_%-%.]", ""))
+end
+
 --- Ordnet einen Attribut-/Werte-Namen als Ausdauer-Kandidat ein.
---- "max" = Obergrenze, "current" = aktueller Vorrat, nil = ignoriert.
+--- Rueckgabe: role ("max" | "current" | nil), resource_key ("stamina" | "energy" | "endurance" | nil).
+--- Ausschlussnamen werden VOR der Max-Pruefung geprueft, damit z. B.
+--- "StaminaBar", "StaminaPercent" oder "MaxStaminaRegen" keine Ressource sind.
 local function stamina_classify_name(name)
     if type(name) ~= "string" then
-        return nil
+        return nil, nil
     end
-    local normalized = string.lower(name)
-    normalized = string.gsub(normalized, "[%s_%-%.]", "")
+    local normalized = stamina_normalize_name(name)
     if normalized == "" then
-        return nil
+        return nil, nil
     end
-    if not (normalized:find("stamina", 1, true)
-        or normalized:find("energy", 1, true)
-        or normalized:find("endurance", 1, true))
-    then
-        return nil
+    for index = 1, #STAMINA_NAME_EXCLUDES do
+        if normalized:find(STAMINA_NAME_EXCLUDES[index], 1, true) then
+            return nil, nil
+        end
+    end
+    local resource_key = nil
+    for index = 1, #STAMINA_RESOURCE_WORDS do
+        if normalized:find(STAMINA_RESOURCE_WORDS[index], 1, true) then
+            resource_key = STAMINA_RESOURCE_WORDS[index]
+            break
+        end
+    end
+    if not resource_key then
+        return nil, nil
     end
     if normalized:find("max", 1, true)
         or normalized:find("cap", 1, true)
         or normalized:find("limit", 1, true)
     then
-        return "max"
+        return "max", resource_key
     end
-    for index = 1, #STAMINA_NAME_EXCLUDES do
-        if normalized:find(STAMINA_NAME_EXCLUDES[index], 1, true) then
-            return nil
-        end
-    end
-    return "current"
+    return "current", resource_key
 end
 
 local function stamina_register_target(target)
@@ -3047,39 +3088,31 @@ local function stamina_register_target(target)
     return true
 end
 
---- Scannt die Attribute einer Kern-Instanz und meldet zusaetzlich das groesste
---- gueltige Max-Attribut (fuer die Kern-Max-Fallback-Reihenfolge).
+--- Scannt die Attribute einer Kern-Instanz und registriert Ausdauer-Kandidaten
+--- samt logischer Ressource ("stamina", "energy", "endurance").
 local function stamina_scan_attributes(instance)
     if not instance then
-        return nil, nil
+        return
     end
     local ok, attrs = pcall(instance.GetAttributes, instance)
     if not ok or type(attrs) ~= "table" then
-        return nil, nil
+        return
     end
-    local best_ref, best_value = nil, nil
     for attr_name, value in pairs(attrs) do
         if type(value) == "number" then
-            local role = stamina_classify_name(attr_name)
-            if role then
-                local ref = {
+            local role, key = stamina_classify_name(attr_name)
+            if role and key then
+                stamina_register_target({
                     kind = "attribute",
                     instance = instance,
                     name = attr_name,
                     role = role,
+                    key = key,
                     owner = instance,
-                }
-                stamina_register_target(ref)
-                if role == "max" and stamina_valid_max(value) then
-                    if best_value == nil or value > best_value then
-                        best_ref = ref
-                        best_value = value
-                    end
-                end
+                })
             end
         end
     end
-    return best_ref, best_value
 end
 
 --- Sucht Zahlenwerte (NumberValue/IntValue) mit Ausdauer-Namen unter einem Container.
@@ -3096,8 +3129,8 @@ local function stamina_scan_value_objects(root)
         local descendant = descendants[index]
         if descendant:IsA("NumberValue") or descendant:IsA("IntValue") then
             local name = descendant.Name
-            local role = stamina_classify_name(name)
-            if role then
+            local role, key = stamina_classify_name(name)
+            if role and key then
                 local value_ok, value = pcall(function()
                     return descendant.Value
                 end)
@@ -3107,6 +3140,7 @@ local function stamina_scan_value_objects(root)
                         instance = descendant,
                         name = tostring(name),
                         role = role,
+                        key = key,
                         owner = descendant.Parent,
                     })
                 end
@@ -3119,14 +3153,112 @@ end
 -- Kandidatenwerte, die Funktion ist aber weiter unten definiert.
 local stamina_read_target
 
+local function stamina_current_name_exact(name, key)
+    local normalized = stamina_normalize_name(name)
+    return normalized == key
+        or normalized == ("current" .. key)
+        or normalized == (key .. "current")
+end
+
+local function stamina_max_name_exact(name, key)
+    local normalized = stamina_normalize_name(name)
+    return normalized == ("max" .. key) or normalized == (key .. "max")
+end
+
+--- Anker-Prioritaet fuer den aktuellen Wert einer logischen Ressource:
+--- 1) Charakter-Attribut, 2) Spieler-Attribut, 3) Humanoid-Attribut,
+--- 4) Zahlenwert (PlayerGui/Backpack). Innerhalb einer Stufe gewinnt der exakte
+--- Name ("Stamina" vor "CurrentStamina"), danach deterministisch der Name.
+local function stamina_core_anchor_rank(instance, ctx)
+    if ctx and ctx.character and instance == ctx.character then
+        return 1
+    end
+    if instance == LocalPlayer then
+        return 2
+    end
+    if ctx and ctx.humanoid and instance == ctx.humanoid then
+        return 3
+    end
+    return 4
+end
+
+local function stamina_anchor_is_better(candidate, best, ctx)
+    local candidate_rank = stamina_core_anchor_rank(candidate.instance, ctx)
+    local best_rank = stamina_core_anchor_rank(best.instance, ctx)
+    if candidate_rank ~= best_rank then
+        return candidate_rank < best_rank
+    end
+    local candidate_exact = (candidate.kind == "attribute" and stamina_current_name_exact(candidate.name, candidate.key)) and 0 or 1
+    local best_exact = (best.kind == "attribute" and stamina_current_name_exact(best.name, best.key)) and 0 or 1
+    if candidate_exact ~= best_exact then
+        return candidate_exact < best_exact
+    end
+    local candidate_exact_value = (candidate.kind == "value" and stamina_current_name_exact(candidate.name, candidate.key)) and 0 or 1
+    local best_exact_value = (best.kind == "value" and stamina_current_name_exact(best.name, best.key)) and 0 or 1
+    if candidate_exact_value ~= best_exact_value then
+        return candidate_exact_value < best_exact_value
+    end
+    local candidate_name = tostring(candidate.kind) .. ":" .. stamina_normalize_name(candidate.name)
+    local best_name = tostring(best.kind) .. ":" .. stamina_normalize_name(best.name)
+    return candidate_name < best_name
+end
+
+--- Rangfolge der Max-Kandidaten fuer eine Ressource (niedriger = besser):
+--- gleiche Instanz, gleicher Besitzer, Kern-Max-Attribut (Spieler, Charakter,
+--- Humanoid), sonstiges. Innerhalb jeder Stufe gewinnt "MaxStamina" vor
+--- "StaminaCap". Es wird nie das groesste Max einer fremden Ressource genommen.
+local function stamina_core_max_rank(instance, ctx)
+    if instance == LocalPlayer then
+        return 1
+    end
+    if ctx and ctx.character and instance == ctx.character then
+        return 2
+    end
+    if ctx and ctx.humanoid and instance == ctx.humanoid then
+        return 3
+    end
+    return nil
+end
+
+local function stamina_max_candidate_priority(candidate, anchor, ctx)
+    local exact = stamina_max_name_exact(candidate.name, anchor.key) and 0 or 1
+    if candidate.instance == anchor.instance then
+        return exact
+    end
+    if anchor.owner ~= nil and candidate.owner == anchor.owner then
+        return 2 + exact
+    end
+    local core_rank = stamina_core_max_rank(candidate.instance, ctx)
+    if core_rank then
+        return 4 + (core_rank - 1) * 2 + exact
+    end
+    return 10 + exact
+end
+
+local function stamina_max_candidate_before(a, b, anchor, ctx)
+    local priority_a = stamina_max_candidate_priority(a, anchor, ctx)
+    local priority_b = stamina_max_candidate_priority(b, anchor, ctx)
+    if priority_a ~= priority_b then
+        return priority_a < priority_b
+    end
+    local name_a = stamina_normalize_name(a.name)
+    local name_b = stamina_normalize_name(b.name)
+    if name_a ~= name_b then
+        return name_a < name_b
+    end
+    return tostring(a.kind) < tostring(b.kind)
+end
+
 --- Sucht Ausdauer-Attribute an Spieler, Charakter und Humanoid sowie Zahlenwerte
 --- in PlayerGui/Backpack. Periodisch aufgefrischt (Intervall: regen_scan_interval).
 function Stamina.refresh_targets()
     Stamina.targets = {}
     Stamina.target_map = {}
+    Stamina.core_max_ref = nil
+    Stamina.any_max_ref = nil
     if not LocalPlayer then
-        Stamina.core_max_ref = nil
-        Stamina.any_max_ref = nil
+        Stamina.groups = {}
+        Stamina.regen_states = {}
         Stamina.scan_at = Utils.now()
         Stamina.scan_character = nil
         return
@@ -3138,66 +3270,83 @@ function Stamina.refresh_targets()
 
     -- Nur die drei Kern-Instanzen liefern Attribute (drei API-Aufrufe statt
     -- GetAttributes() auf jedem einzelnen Nachfahren des Spielerbaums).
-    local core_max_ref, core_max_value = nil, nil
-    local function scan_core(instance)
-        local ref, value = stamina_scan_attributes(instance)
-        if ref and (core_max_value == nil or value > core_max_value) then
-            core_max_ref = ref
-            core_max_value = value
-        end
-    end
-    scan_core(LocalPlayer)
+    stamina_scan_attributes(LocalPlayer)
     if character then
-        scan_core(character)
+        stamina_scan_attributes(character)
     end
     if humanoid then
-        scan_core(humanoid)
+        stamina_scan_attributes(humanoid)
     end
-    Stamina.core_max_ref = core_max_ref
 
     -- Zahlenwerte liegen typischerweise in PlayerGui (Ausdauerleiste) oder Backpack.
     -- PlayerScripts & Co. enthalten keine Ausdauerwerte und werden bewusst ausgelassen.
     stamina_scan_value_objects(LocalPlayer:FindFirstChild("PlayerGui"))
     stamina_scan_value_objects(LocalPlayer:FindFirstChild("Backpack"))
 
-    -- Fuer jeden "current"-Kandidaten passende Max-Kandidaten vormerken
-    -- (gleiche Instanz oder gleicher Besitzer), damit pro Tick keine Suche noetig ist.
+    -- Kandidaten nach logischer Ressource gruppieren. Jede Gruppe bekommt genau
+    -- einen Anker (Quelle) und eine deterministisch sortierte Max-Kandidatenliste.
+    local groups = {}
     for index = 1, #Stamina.targets do
         local entry = Stamina.targets[index]
-        if entry.role == "current" then
-            local refs = nil
-            for other = 1, #Stamina.targets do
-                local candidate = Stamina.targets[other]
-                if candidate.role == "max" and candidate ~= entry then
-                    local matches = candidate.instance == entry.instance
-                        or (entry.owner ~= nil and candidate.owner == entry.owner)
-                    if matches then
-                        if not refs then
-                            refs = {}
-                        end
-                        refs[#refs + 1] = candidate
-                    end
+        if entry.key then
+            local group = groups[entry.key]
+            if not group then
+                group = {
+                    key = entry.key,
+                    currents = {},
+                    max_candidates = {},
+                    anchor = nil,
+                    max_refs = {},
+                }
+                groups[entry.key] = group
+            end
+            if entry.role == "current" then
+                group.currents[#group.currents + 1] = entry
+            elseif entry.role == "max" then
+                group.max_candidates[#group.max_candidates + 1] = entry
+            end
+        end
+    end
+    for _, group in pairs(groups) do
+        local anchor = nil
+        for index = 1, #group.currents do
+            local candidate = group.currents[index]
+            if anchor == nil or stamina_anchor_is_better(candidate, anchor, ctx) then
+                anchor = candidate
+            end
+        end
+        group.anchor = anchor
+        if anchor then
+            local refs = {}
+            for index = 1, #group.max_candidates do
+                local candidate = group.max_candidates[index]
+                if candidate.key == anchor.key then
+                    refs[#refs + 1] = candidate
                 end
             end
-            entry.max_refs = refs
+            table.sort(refs, function(a, b)
+                return stamina_max_candidate_before(a, b, anchor, ctx)
+            end)
+            group.max_refs = refs
         end
     end
+    Stamina.groups = groups
+    Stamina.core_max_ref = nil
+    Stamina.any_max_ref = nil
 
-    -- Bester Max-Kandidat ueberhaupt (gleiche Prio wie im alten Modul: erst
-    -- passende Max-Werte am selben Objekt/Besitzer, dann Kern-Max-Attribute,
-    -- dann irgendein Max-Kandidat, dann MaxStamina/Fallback).
-    local any_max_ref, any_max_value = nil, nil
-    for index = 1, #Stamina.targets do
-        local candidate = Stamina.targets[index]
-        if candidate.role == "max" then
-            local value = stamina_read_target(candidate)
-            if stamina_valid_max(value) and (any_max_value == nil or value > any_max_value) then
-                any_max_ref = candidate
-                any_max_value = value
-            end
+    -- Laufzeitzustand nur behalten, wenn der Anker derselbe bleibt. Bei neuem
+    -- Anker (z. B. Respawn oder neuer Name) wird die Basis neu eingelesen.
+    for key, state in pairs(Stamina.regen_states) do
+        local group = groups[key]
+        local anchor = group and group.anchor
+        if not anchor
+            or state.anchor_instance ~= anchor.instance
+            or state.anchor_kind ~= anchor.kind
+            or state.anchor_name ~= anchor.name
+        then
+            Stamina.regen_states[key] = nil
         end
     end
-    Stamina.any_max_ref = any_max_ref
 
     Stamina.scan_at = Utils.now()
     Stamina.scan_character = character
@@ -3260,59 +3409,29 @@ local function stamina_write_target(target, value)
     return false
 end
 
---- Ermittelt die Obergrenze fuer einen Ausdauer-Kandidaten ohne Suche pro Tick:
---- 1) vorgemerkte Max-Kandidaten (gleiche Instanz/gleicher Besitzer), groesster Wert,
---- 2) Kern-Max-Attribute (MaxStamina, MaxEnergy, ... an Spieler/Charakter/Humanoid),
---- 3) groesster sonstiger Max-Kandidat,
---- 4) MaxStamina-Logik bzw. Konfigurations-Fallback.
-local function stamina_resolve_max(entry, ctx, core_max)
-    local refs = entry and entry.max_refs
+--- Obergrenze einer logischen Ressource: erster gueltiger Kandidat in der
+--- deterministisch sortierten Liste (gleiche Instanz, gleicher Besitzer,
+--- Kern-Max-Attribut, sonstiges) - niemals das Maximum einer fremden Ressource.
+--- Ohne Kandidat gilt der konfigurierte Ausdauer-Fallback.
+local function stamina_group_max(group)
+    local refs = group and group.max_refs
     if refs then
-        local best = nil
         for index = 1, #refs do
             local value = stamina_read_target(refs[index])
-            if stamina_valid_max(value) and (best == nil or value > best) then
-                best = value
+            if stamina_valid_max(value) then
+                return value
             end
         end
-        if best then
-            return best
-        end
     end
-    local core_ref = Stamina.core_max_ref
-    if core_ref then
-        local value = stamina_read_target(core_ref)
-        if stamina_valid_max(value) then
-            return value
-        end
-    end
-    local any_ref = Stamina.any_max_ref
-    if any_ref then
-        local value = stamina_read_target(any_ref)
-        if stamina_valid_max(value) then
-            return value
-        end
-    end
-    if stamina_valid_max(core_max) then
-        return core_max
-    end
-    return get_stamina_target(LocalPlayer, ctx and ctx.character, ctx and ctx.humanoid)
-end
-
-local function stamina_is_legacy_attribute_target(entry, character, humanoid)
-    if entry.kind ~= "attribute" or entry.name ~= "Stamina" then
-        return false
-    end
-    return entry.instance == character
-        or entry.instance == LocalPlayer
-        or (humanoid ~= nil and entry.instance == humanoid)
+    return CONFIG.player.stamina_fallback
 end
 
 --==============================================================
 -- Unendlich Ausdauer
 --==============================================================
---- Haelt alle erkannten Ausdauerwerte auf ihrem Maximum. Geschrieben wird nur,
---- wenn ein Wert tatsaechlich darunter liegt - kein Dauerfeuer von SetAttribute.
+--- Haelt alle erkannten Ausdauerwerte auf ihrer ressourceneigenen Obergrenze.
+--- Geschrieben wird nur, wenn ein Wert tatsaechlich darunter liegt - kein
+--- Dauerfeuer von SetAttribute.
 function Stamina.apply(force_pulse)
     if not LocalPlayer then
         return false
@@ -3326,7 +3445,14 @@ function Stamina.apply(force_pulse)
     local now = Utils.now()
 
     stamina_maybe_refresh_targets(false)
+    -- Legacy-Kernmaximum wie bisher live aufloesen (MaxStamina an Spieler,
+    -- Charakter, Humanoid), damit Aenderungen sofort wirken. Fuer die weiteren
+    -- Stamina-Spiegel gilt derselbe Wert; Energy/Endurance nutzen ihre eigene
+    -- Gruppe und niemals MaxStamina.
     local core_max = get_stamina_target(LocalPlayer, character, humanoid)
+    if not stamina_valid_max(core_max) then
+        core_max = CONFIG.player.stamina_fallback
+    end
 
     -- 1) Spieler-Attribut "Stamina": nur auffuellen, wenn das Spiel es bereits nutzt.
     local player_stamina = LocalPlayer:GetAttribute("Stamina")
@@ -3355,15 +3481,15 @@ function Stamina.apply(force_pulse)
         end
     end
 
-    -- 5) Weitere erkannte Ausdauer-Attribute/-Werte (z. B. Energy, CurrentStamina
-    --    oder Zahlenwerte in PlayerGui) ebenfalls auf ihr Maximum setzen.
-    for index = 1, #Stamina.targets do
-        local entry = Stamina.targets[index]
-        if entry.role == "current" and not stamina_is_legacy_attribute_target(entry, character, humanoid) then
-            local current = stamina_read_target(entry)
-            if type(current) == "number" then
-                local max_value = stamina_resolve_max(entry, ctx, core_max)
-                if stamina_valid_max(max_value) and current < max_value - STAMINA_EPSILON then
+    -- 5) Alle ressourcenbezogenen aktuellen Werte (Stamina-Spiegel, Energy,
+    --    Endurance, Zahlenwerte in PlayerGui/Backpack) auf ihr eigenes Maximum setzen.
+    for key, group in pairs(Stamina.groups) do
+        local max_value = key == "stamina" and core_max or stamina_group_max(group)
+        if stamina_valid_max(max_value) then
+            for index = 1, #group.currents do
+                local entry = group.currents[index]
+                local current = stamina_read_target(entry)
+                if type(current) == "number" and current < max_value - STAMINA_EPSILON then
                     stamina_write_target(entry, max_value)
                 end
             end
@@ -3380,13 +3506,20 @@ end
 --==============================================================
 -- Ausdauer-Regeneration (deterministisch, 1x bis 5x)
 --==============================================================
---- Erholt die Ausdauer gleichmaessig und nachvollziehbar:
----   Zuwachs pro Sekunde = Maximalwert * regen_fallback_rate * Multiplikator
+--- Erholt jede logische Ressource (Stamina, Energy, Endurance) gleichmaessig:
+---   Zuwachs pro Sekunde = ressourceneigenes Maximum * regen_fallback_rate
+---                        * Multiplikator
 --- (bei regen_fallback_rate = 0.1 also 10 %/s bei 1x, 50 %/s bei 5x).
---- Der Wert steigt ausschliesslich monoton bis zum Maximum; es wird nichts
---- gegengerechnet und nichts aufaddiert, was das Spiel selbst tut.
---- Waehrend Sprinten oder Latch ruht die Erholung. Bei aktivem Unendlich
---- Ausdauer ist die Regeneration ausgesetzt (kein doppelter Schreiber).
+--- Pro Ressource gibt es genau einen Anker (Quelle). Alle erkannten Spiegel
+--- (z. B. Charakter-/Spieler-/Humanoid-Attribut und HUD-Zahlenwerte) werden pro
+--- Tick mit demselben Zielwert beschrieben. Aendert das Spiel den Anker
+--- (Verbrauch oder eigene Regeneration), wird der beobachtete Wert zur neuen
+--- Basis; derselbe Fortschritt wird nie auf mehrere Spiegel addiert.
+--- Die Erholung laeuft bei lebendigem Charakter in jedem Frame gleichmaessig
+--- weiter - auch beim Sprinten und waehrend eines Latch. Verbraucht das Spiel
+--- Ausdauer, wird der beobachtete Ankerwert zur neuen Basis und der Zuwachs
+--- kommt obendrauf. Bei aktivem Unendlich Ausdauer ist die Regeneration
+--- ausgesetzt (kein doppelter Schreiber).
 function Stamina.apply_regen(delta_time)
     if Stamina.enabled or not Stamina.fast_regen or not LocalPlayer then
         return 0
@@ -3402,10 +3535,6 @@ function Stamina.apply_regen(delta_time)
     elseif dt > 1 then
         dt = 1
     end
-
-    local character = ctx.character
-    local humanoid = ctx.humanoid
-    local hrp = ctx.hrp
 
     local cfg = CONFIG.player
     local min_mult = tonumber(cfg.min_regen_multiplier) or 1
@@ -3424,32 +3553,85 @@ function Stamina.apply_regen(delta_time)
         base_rate = 0
     end
 
-    if stamina_is_latched(character, humanoid, hrp) then
-        return 0
-    end
-    local move_dir = humanoid.MoveDirection
-    local moving = move_dir ~= nil and move_dir.Magnitude ~= nil and move_dir.Magnitude > 0.05
-    if moving and stamina_shift_down() then
-        return 0
-    end
-
     stamina_maybe_refresh_targets(false)
-    local core_max = get_stamina_target(LocalPlayer, character, humanoid)
     local boosted_total = 0
 
-    for index = 1, #Stamina.targets do
-        local entry = Stamina.targets[index]
-        if entry.role == "current" then
-            local current = stamina_read_target(entry)
-            if type(current) == "number" then
-                local max_value = stamina_resolve_max(entry, ctx, core_max)
-                if stamina_valid_max(max_value) and current < max_value - STAMINA_EPSILON then
-                    local gain = max_value * base_rate * multiplier * dt
-                    local new_value = math.min(max_value, current + gain)
-                    if new_value > current + 1e-6 and stamina_write_target(entry, new_value) then
-                        boosted_total += (new_value - current)
+    for key, group in pairs(Stamina.groups) do
+        local anchor = group.anchor
+        local max_value = stamina_group_max(group)
+        local observed = anchor and stamina_read_target(anchor) or nil
+        if anchor and stamina_valid_max(max_value) and type(observed) == "number" then
+            local state = Stamina.regen_states[key]
+            if state == nil
+                or state.anchor_instance ~= anchor.instance
+                or state.anchor_kind ~= anchor.kind
+                or state.anchor_name ~= anchor.name
+            then
+                state = {
+                    anchor_instance = anchor.instance,
+                    anchor_kind = anchor.kind,
+                    anchor_name = anchor.name,
+                    value = observed,
+                    initialized = false,
+                }
+                Stamina.regen_states[key] = state
+            end
+
+            local baseline
+            if not state.initialized then
+                baseline = observed
+                state.initialized = true
+            elseif math.abs(observed - state.value) > STAMINA_EPSILON then
+                -- Das Spiel hat den Anker seit unserem letzten Schreiben veraendert
+                -- (Verbrauch oder eigene Regeneration). Diesen Wert als neue Basis
+                -- uebernehmen, statt den Fortschritt doppelt zu zaehlen.
+                baseline = observed
+            else
+                baseline = state.value
+            end
+
+            local target = baseline
+            if baseline < max_value - STAMINA_EPSILON then
+                local gain = max_value * base_rate * multiplier * dt
+                if gain > 0 then
+                    target = math.min(max_value, baseline + gain)
+                end
+            end
+
+            -- Auch ohne Zuwachs (z. B. am Maximum) alle Spiegel angleichen.
+            local need_write = target > baseline + 1e-9
+            if not need_write then
+                for index = 1, #group.currents do
+                    local current = stamina_read_target(group.currents[index])
+                    if type(current) == "number" and math.abs(current - target) > STAMINA_EPSILON then
+                        need_write = true
+                        break
                     end
                 end
+            end
+
+            if need_write then
+                local anchor_ok = true
+                for index = 1, #group.currents do
+                    local entry = group.currents[index]
+                    local current = stamina_read_target(entry)
+                    if type(current) ~= "number" or math.abs(current - target) > STAMINA_EPSILON then
+                        local ok = stamina_write_target(entry, target)
+                        if entry == anchor and not ok then
+                            anchor_ok = false
+                        end
+                    end
+                end
+                if anchor_ok then
+                    if target > baseline + 1e-9 then
+                        boosted_total += (target - baseline)
+                    end
+                    state.value = target
+                else
+                    state.value = observed
+                end
+            else
+                state.value = target
             end
         end
     end
@@ -3457,36 +3639,58 @@ function Stamina.apply_regen(delta_time)
 end
 
 --==============================================================
--- Schnellheilung (deterministisch: Heilrate LP/s)
+-- Lebensregeneration (eigenstaendig, deterministisch, 1x bis 5x)
 --==============================================================
-function Stamina.apply_heal(delta_time)
-    if not Stamina.fast_heal or not LocalPlayer then
+--- Heilt monoton und gleichmaessig mit dem eigenen Lebens-Faktor:
+---   Zuwachs pro Sekunde = MaxHealth * life_regen_base_rate * Multiplikator
+--- (bei life_regen_base_rate = 0.1 also 10 %/s bei 1x, 50 %/s bei 5x).
+--- Der zuletzt geschriebene Wert ist die Basis; jede externe Aenderung
+--- (Schaden oder Fremdheilung) setzt die Basis auf den beobachteten Wert
+--- zurueck, statt einen Doppel-/Verlustzuwachs zu erzeugen. Ein Heartbeat
+--- ohne Zeitfortschritt (dt <= 0) heilt nicht. Laeuft unabhaengig von
+--- Ausdauer-Regeneration und Unendlich Ausdauer.
+function Stamina.apply_life_regen(delta_time)
+    if not Stamina.life_regen or not LocalPlayer then
         return false
     end
     local ctx = stamina_refresh_context()
-    if not ctx or not ctx.humanoid or not ctx.alive then
+    if not ctx or not ctx.humanoid then
+        Stamina.life_state = nil
+        return false
+    end
+    if not ctx.alive then
+        Stamina.life_state = nil
         return false
     end
 
-    local dt = tonumber(delta_time)
-    if not dt or dt <= 0 then
-        dt = 1 / 60
+    local dt = tonumber(delta_time) or 0
+    if dt <= 0 then
+        return false
     elseif dt > 1 then
         dt = 1
     end
 
-    local min_rate = tonumber(CONFIG.player.min_heal_rate) or 1
-    local max_rate = tonumber(CONFIG.player.max_heal_rate) or 50
-    local rate = tonumber(Stamina.heal_rate) or CONFIG.player.default_heal_rate
-    if rate < min_rate then
-        rate = min_rate
-    elseif rate > max_rate then
-        rate = max_rate
+    local cfg = CONFIG.player
+    local min_mult = tonumber(cfg.min_life_regen_multiplier) or 1
+    local max_mult = tonumber(cfg.max_life_regen_multiplier) or 5
+    if max_mult < min_mult then
+        max_mult = min_mult
+    end
+    local multiplier = tonumber(Stamina.life_regen_multiplier) or tonumber(cfg.default_life_regen_multiplier) or min_mult
+    if multiplier < min_mult then
+        multiplier = min_mult
+    elseif multiplier > max_mult then
+        multiplier = max_mult
+    end
+    local base_rate = tonumber(cfg.life_regen_base_rate) or 0.1
+    if base_rate < 0 then
+        base_rate = 0
     end
 
     local humanoid = ctx.humanoid
     local health = tonumber(humanoid.Health) or 0
     if health <= 0 then
+        Stamina.life_state = nil
         return false
     end
     local max_health = tonumber(humanoid.MaxHealth) or 100
@@ -3494,16 +3698,46 @@ function Stamina.apply_heal(delta_time)
         max_health = 100
     end
     if health >= max_health then
+        Stamina.life_state = nil
         return false
     end
 
-    local target = math.min(max_health, health + rate * dt)
-    if target <= health then
+    local state = Stamina.life_state
+    if state == nil or state.character ~= ctx.character or state.humanoid ~= humanoid then
+        state = {
+            character = ctx.character,
+            humanoid = humanoid,
+            value = health,
+        }
+        Stamina.life_state = state
+    end
+
+    local baseline
+    if math.abs(health - state.value) > STAMINA_EPSILON then
+        baseline = health
+    else
+        baseline = state.value
+    end
+
+    local gain = max_health * base_rate * multiplier * dt
+    if gain <= 0 then
+        state.value = baseline
+        return false
+    end
+
+    local target = math.min(max_health, baseline + gain)
+    if target <= health + 1e-6 then
+        state.value = health
         return false
     end
     local ok = pcall(function()
         humanoid.Health = target
     end)
+    if ok then
+        state.value = target
+    else
+        state.value = health
+    end
     return ok
 end
 
@@ -3615,36 +3849,46 @@ function Stamina.update_toggle_ui()
     apply_toggle_style(Stamina.toggle_button, Stamina.enabled)
 end
 
-function Stamina.set_heal_rate(value)
-    local cfg = CONFIG.player
-    local min_rate = tonumber(cfg.min_heal_rate) or 1
-    local max_rate = tonumber(cfg.max_heal_rate) or 50
-    local step = math.max(tonumber(cfg.heal_rate_step) or 1, 1)
-    local clamped = math.clamp(tonumber(value) or cfg.default_heal_rate, min_rate, max_rate)
-    local rounded = math.clamp(math.floor(clamped / step + 0.5) * step, min_rate, max_rate)
-    Stamina.heal_rate = rounded
+local function stamina_format_multiplier(value)
+    return tostring(value) .. "x"
+end
 
-    local span = math.max(max_rate - min_rate, 1)
-    local ratio = math.clamp((rounded - min_rate) / span, 0, 1)
-    if Stamina.heal_slider then
-        Stamina.heal_slider.fill.Size = UDim2.new(ratio, 0, 1, 0)
-        Stamina.heal_slider.knob.Position = UDim2.new(ratio, 0, 0.5, 0)
+function Stamina.set_life_regen_multiplier(value)
+    local cfg = CONFIG.player
+    local min_mult = tonumber(cfg.min_life_regen_multiplier) or 1
+    local max_mult = tonumber(cfg.max_life_regen_multiplier) or 5
+    if max_mult < min_mult then
+        max_mult = min_mult
     end
-    if Stamina.heal_value_label then
-        Stamina.heal_value_label.Text = string.format("%d LP/s", rounded)
+    local step = math.max(tonumber(cfg.life_regen_multiplier_step) or 1, 1)
+    local clamped = math.clamp(tonumber(value) or cfg.default_life_regen_multiplier, min_mult, max_mult)
+    local rounded = math.clamp(math.floor(clamped / step + 0.5) * step, min_mult, max_mult)
+    Stamina.life_regen_multiplier = rounded
+
+    local span = math.max(max_mult - min_mult, 1)
+    local ratio = math.clamp((rounded - min_mult) / span, 0, 1)
+    if Stamina.life_slider then
+        Stamina.life_slider.fill.Size = UDim2.new(ratio, 0, 1, 0)
+        Stamina.life_slider.knob.Position = UDim2.new(ratio, 0, 0.5, 0)
+    end
+    if Stamina.life_value_label then
+        Stamina.life_value_label.Text = stamina_format_multiplier(rounded)
     end
     return rounded
 end
 
-function Stamina.update_heal_ui()
-    apply_toggle_style(Stamina.heal_toggle_button, Stamina.fast_heal)
-    Stamina.set_heal_rate(Stamina.heal_rate)
+function Stamina.update_life_ui()
+    apply_toggle_style(Stamina.life_toggle_button, Stamina.life_regen)
+    Stamina.set_life_regen_multiplier(Stamina.life_regen_multiplier)
 end
 
 function Stamina.set_regen_multiplier(value)
     local cfg = CONFIG.player
     local min_mult = tonumber(cfg.min_regen_multiplier) or 1
     local max_mult = tonumber(cfg.max_regen_multiplier) or 5
+    if max_mult < min_mult then
+        max_mult = min_mult
+    end
     local step = math.max(tonumber(cfg.regen_multiplier_step) or 1, 1)
     local clamped = math.clamp(tonumber(value) or cfg.default_regen_multiplier, min_mult, max_mult)
     local rounded = math.clamp(math.floor(clamped / step + 0.5) * step, min_mult, max_mult)
@@ -3657,7 +3901,7 @@ function Stamina.set_regen_multiplier(value)
         Stamina.regen_slider.knob.Position = UDim2.new(ratio, 0, 0.5, 0)
     end
     if Stamina.regen_value_label then
-        Stamina.regen_value_label.Text = string.format("%dx", rounded)
+        Stamina.regen_value_label.Text = stamina_format_multiplier(rounded)
     end
     return rounded
 end
@@ -3705,8 +3949,8 @@ local function stamina_tick(delta_time)
     elseif Stamina.fast_regen then
         stamina_run_guarded("Ausdauer-Regeneration", Stamina.apply_regen, delta_time)
     end
-    if Stamina.fast_heal and ctx.alive then
-        stamina_run_guarded("Schnellheilung", Stamina.apply_heal, delta_time)
+    if Stamina.life_regen then
+        stamina_run_guarded("Lebensregeneration", Stamina.apply_life_regen, delta_time)
     end
     if Stamina.enabled then
         stamina_run_guarded("Sprinttempo", Stamina.enforce_speed)
@@ -3714,7 +3958,7 @@ local function stamina_tick(delta_time)
 end
 
 local function stamina_should_run()
-    return Stamina.enabled or Stamina.fast_regen or Stamina.fast_heal
+    return Stamina.enabled or Stamina.fast_regen or Stamina.life_regen
 end
 
 local function stamina_sync_connection()
@@ -3796,16 +4040,17 @@ function Stamina.set_enabled(enabled)
     end
 end
 
-function Stamina.set_fast_heal(enabled)
+function Stamina.set_life_regen(enabled)
     enabled = enabled == true
-    if Stamina.fast_heal == enabled then
-        Stamina.update_heal_ui()
+    if Stamina.life_regen == enabled then
+        Stamina.update_life_ui()
         return
     end
-    Stamina.fast_heal = enabled
+    Stamina.life_regen = enabled
+    Stamina.life_state = nil
     stamina_sync_connection()
-    Stamina.update_heal_ui()
-    GUI.set_status(enabled and "Schnellheilung an" or "Schnellheilung aus")
+    Stamina.update_life_ui()
+    GUI.set_status(enabled and "Lebensregeneration an" or "Lebensregeneration aus")
 end
 
 function Stamina.set_fast_regen(enabled)
@@ -3816,6 +4061,7 @@ function Stamina.set_fast_regen(enabled)
     end
     Stamina.fast_regen = enabled
     Stamina.tracks = {}
+    Stamina.regen_states = {}
     if enabled then
         Stamina.refresh_targets()
     else
@@ -3828,9 +4074,9 @@ end
 
 function Stamina.shutdown()
     Stamina.enabled = false
-    Stamina.fast_heal = false
+    Stamina.life_regen = false
     Stamina.fast_regen = false
-    Stamina.heal_rate = CONFIG.player.default_heal_rate
+    Stamina.life_regen_multiplier = CONFIG.player.default_life_regen_multiplier
     Stamina.regen_multiplier = CONFIG.player.default_regen_multiplier
     if State.stamina_connection then
         Utils.disconnect(State.stamina_connection)
@@ -3854,15 +4100,18 @@ function Stamina.shutdown()
     stamina_reset_event_tracking()
     Stamina.tracked_shift_down = false
     Stamina.toggle_button = nil
-    Stamina.heal_toggle_button = nil
-    Stamina.heal_slider = nil
-    Stamina.heal_value_label = nil
+    Stamina.life_toggle_button = nil
+    Stamina.life_slider = nil
+    Stamina.life_value_label = nil
     Stamina.regen_toggle_button = nil
     Stamina.regen_slider = nil
     Stamina.regen_value_label = nil
     Stamina.targets = {}
     Stamina.target_map = {}
+    Stamina.groups = {}
     Stamina.tracks = {}
+    Stamina.regen_states = {}
+    Stamina.life_state = nil
     Stamina.scan_at = nil
     Stamina.scan_character = nil
     Stamina.last_regen_error_at = nil
@@ -3972,8 +4221,8 @@ function Stamina.build_page(page)
         Parent = card,
     })
 
-    local heal_row = Utils.create("Frame", {
-        Name = "HealRow",
+    local life_row = Utils.create("Frame", {
+        Name = "LifeRow",
         Position = UDim2.new(0, 0, 0, 58),
         Size = UDim2.new(1, 0, 0, 26),
         BackgroundTransparency = 1,
@@ -3981,19 +4230,19 @@ function Stamina.build_page(page)
     })
 
     Utils.create("TextLabel", {
-        Name = "HealLabel",
+        Name = "LifeLabel",
         Size = UDim2.new(0.7, 0, 1, 0),
         BackgroundTransparency = 1,
-        Text = "Schnellheilung",
+        Text = "Lebensregeneration",
         TextXAlignment = Enum.TextXAlignment.Left,
         TextColor3 = CONFIG.text,
         TextSize = 14,
         Font = Enum.Font.GothamMedium,
-        Parent = heal_row,
+        Parent = life_row,
     })
 
-    Stamina.heal_toggle_button = Utils.create("TextButton", {
-        Name = "HealToggle",
+    Stamina.life_toggle_button = Utils.create("TextButton", {
+        Name = "LifeToggle",
         Position = UDim2.new(1, 0, 0.5, 0),
         AnchorPoint = Vector2.new(1, 0.5),
         Size = UDim2.fromOffset(68, 26),
@@ -4004,21 +4253,21 @@ function Stamina.build_page(page)
         TextColor3 = CONFIG.text_muted,
         TextSize = 12,
         Font = Enum.Font.GothamBold,
-        Parent = heal_row,
+        Parent = life_row,
     })
-    Utils.corner(Stamina.heal_toggle_button, 13)
-    Utils.stroke(Stamina.heal_toggle_button, CONFIG.panel_border, 0.3, 1)
-    GUI.attach_press_animation(Stamina.heal_toggle_button)
-    Utils.connect(Stamina.heal_toggle_button.Activated, function()
-        Stamina.set_fast_heal(not Stamina.fast_heal)
+    Utils.corner(Stamina.life_toggle_button, 13)
+    Utils.stroke(Stamina.life_toggle_button, CONFIG.panel_border, 0.3, 1)
+    GUI.attach_press_animation(Stamina.life_toggle_button)
+    Utils.connect(Stamina.life_toggle_button.Activated, function()
+        Stamina.set_life_regen(not Stamina.life_regen)
     end)
 
     Utils.create("TextLabel", {
-        Name = "HealDescription",
+        Name = "LifeDescription",
         Position = UDim2.new(0, 0, 0, 86),
         Size = UDim2.new(1, 0, 0, 14),
         BackgroundTransparency = 1,
-        Text = "Regeneriert dein Leben automatisch mit der eingestellten Heilrate.",
+        Text = "Regeneriert dein Leben automatisch: 1x = 10 % Max-LP/s.",
         TextXAlignment = Enum.TextXAlignment.Left,
         TextYAlignment = Enum.TextYAlignment.Top,
         TextColor3 = CONFIG.text_muted,
@@ -4038,19 +4287,19 @@ function Stamina.build_page(page)
     })
 
     Utils.create("TextLabel", {
-        Name = "HealRateLabel",
+        Name = "LifeMultiplierLabel",
         Position = UDim2.new(0, 0, 0, 113),
         Size = UDim2.new(0.6, 0, 0, 16),
         BackgroundTransparency = 1,
-        Text = "Heilrate",
+        Text = "Regenerationsfaktor",
         TextXAlignment = Enum.TextXAlignment.Left,
         TextColor3 = CONFIG.text,
         TextSize = 13,
         Font = Enum.Font.GothamMedium,
         Parent = card,
     })
-    Stamina.heal_value_label = Utils.create("TextLabel", {
-        Name = "HealRateValue",
+    Stamina.life_value_label = Utils.create("TextLabel", {
+        Name = "LifeMultiplierValue",
         Position = UDim2.new(0.4, 0, 0, 113),
         Size = UDim2.new(0.6, 0, 0, 16),
         BackgroundTransparency = 1,
@@ -4063,7 +4312,7 @@ function Stamina.build_page(page)
     })
 
     local slider_hit = Utils.create("Frame", {
-        Name = "HealRateSlider",
+        Name = "LifeMultiplierSlider",
         Position = UDim2.new(0, 0, 0, 135),
         Size = UDim2.new(1, 0, 0, 24),
         BackgroundTransparency = 1,
@@ -4105,7 +4354,7 @@ function Stamina.build_page(page)
     Utils.corner(knob, 7)
     Utils.stroke(knob, CONFIG.background, 0.25, 2)
 
-    Stamina.heal_slider = {
+    Stamina.life_slider = {
         track = track,
         fill = fill,
         knob = knob,
@@ -4113,11 +4362,11 @@ function Stamina.build_page(page)
     }
 
     Utils.create("TextLabel", {
-        Name = "HealRateMin",
+        Name = "LifeMultiplierMin",
         Position = UDim2.new(0, 0, 0, 160),
         Size = UDim2.new(0.5, 0, 0, 12),
         BackgroundTransparency = 1,
-        Text = tostring(CONFIG.player.min_heal_rate) .. " LP/s",
+        Text = stamina_format_multiplier(CONFIG.player.min_life_regen_multiplier),
         TextXAlignment = Enum.TextXAlignment.Left,
         TextColor3 = CONFIG.text_muted,
         TextSize = 11,
@@ -4125,11 +4374,11 @@ function Stamina.build_page(page)
         Parent = card,
     })
     Utils.create("TextLabel", {
-        Name = "HealRateMax",
+        Name = "LifeMultiplierMax",
         Position = UDim2.new(0.5, 0, 0, 160),
         Size = UDim2.new(0.5, 0, 0, 12),
         BackgroundTransparency = 1,
-        Text = tostring(CONFIG.player.max_heal_rate) .. " LP/s",
+        Text = stamina_format_multiplier(CONFIG.player.max_life_regen_multiplier),
         TextXAlignment = Enum.TextXAlignment.Right,
         TextColor3 = CONFIG.text_muted,
         TextSize = 11,
@@ -4193,7 +4442,7 @@ function Stamina.build_page(page)
         Position = UDim2.new(0, 0, 0, 222),
         Size = UDim2.new(1, 0, 0, 16),
         BackgroundTransparency = 1,
-        Text = "Beschleunigt die Erholung deiner Ausdauer (nicht beim Sprinten). 1x = normal.",
+        Text = "Beschleunigt die Ausdauer-Regeneration: 1x = 10 %/s, 5x = 50 %/s (auch beim Sprinten).",
         TextXAlignment = Enum.TextXAlignment.Left,
         TextYAlignment = Enum.TextYAlignment.Top,
         TextColor3 = CONFIG.text_muted,
@@ -4282,7 +4531,7 @@ function Stamina.build_page(page)
         Position = UDim2.new(0, 0, 0, 292),
         Size = UDim2.new(0.5, 0, 0, 12),
         BackgroundTransparency = 1,
-        Text = string.format("%dx", CONFIG.player.min_regen_multiplier),
+        Text = stamina_format_multiplier(CONFIG.player.min_regen_multiplier),
         TextXAlignment = Enum.TextXAlignment.Left,
         TextColor3 = CONFIG.text_muted,
         TextSize = 11,
@@ -4294,7 +4543,7 @@ function Stamina.build_page(page)
         Position = UDim2.new(0.5, 0, 0, 292),
         Size = UDim2.new(0.5, 0, 0, 12),
         BackgroundTransparency = 1,
-        Text = string.format("%dx", CONFIG.player.max_regen_multiplier),
+        Text = stamina_format_multiplier(CONFIG.player.max_regen_multiplier),
         TextXAlignment = Enum.TextXAlignment.Right,
         TextColor3 = CONFIG.text_muted,
         TextSize = 11,
@@ -4307,7 +4556,7 @@ function Stamina.build_page(page)
         Position = UDim2.new(0, 0, 0, 420),
         Size = UDim2.new(1, 0, 0, 46),
         BackgroundTransparency = 1,
-        Text = "Gilt nur für dich. Schnellheilung heilt mit der Heilrate (LP/s), Ausdauer-Regeneration beschleunigt die Erholung (nicht beim Sprinten).",
+        Text = "Gilt nur für dich. Beide Regenerationen sind unabhängig schaltbar; 1x = 10 % des Maximums pro Sekunde, 5x = 50 %.",
         TextXAlignment = Enum.TextXAlignment.Left,
         TextYAlignment = Enum.TextYAlignment.Top,
         TextWrapped = true,
@@ -4319,15 +4568,15 @@ function Stamina.build_page(page)
 
     local dragging_slider = false
 
-    local function set_from_screen_x(x)
-        if not Stamina.heal_slider then
+    local function set_life_from_screen_x(x)
+        if not Stamina.life_slider then
             return
         end
-        local track_frame = Stamina.heal_slider.track
+        local track_frame = Stamina.life_slider.track
         local track_width = math.max(track_frame.AbsoluteSize.X, 1)
         local ratio = math.clamp((x - track_frame.AbsolutePosition.X) / track_width, 0, 1)
         local cfg = CONFIG.player
-        Stamina.set_heal_rate(cfg.min_heal_rate + (cfg.max_heal_rate - cfg.min_heal_rate) * ratio)
+        Stamina.set_life_regen_multiplier(cfg.min_life_regen_multiplier + (cfg.max_life_regen_multiplier - cfg.min_life_regen_multiplier) * ratio)
     end
 
     Utils.connect(slider_hit.InputBegan, function(input)
@@ -4335,7 +4584,7 @@ function Stamina.build_page(page)
             or input.UserInputType == Enum.UserInputType.Touch
         then
             dragging_slider = true
-            set_from_screen_x(input.Position.X)
+            set_life_from_screen_x(input.Position.X)
             GUI.animate_knob(knob, true)
         end
     end)
@@ -4347,7 +4596,7 @@ function Stamina.build_page(page)
         if input.UserInputType == Enum.UserInputType.MouseMovement
             or input.UserInputType == Enum.UserInputType.Touch
         then
-            set_from_screen_x(input.Position.X)
+            set_life_from_screen_x(input.Position.X)
         end
     end)
 
@@ -4410,7 +4659,7 @@ function Stamina.build_page(page)
     end)
 
     Stamina.update_toggle_ui()
-    Stamina.update_heal_ui()
+    Stamina.update_life_ui()
     Stamina.update_regen_ui()
 end
 
